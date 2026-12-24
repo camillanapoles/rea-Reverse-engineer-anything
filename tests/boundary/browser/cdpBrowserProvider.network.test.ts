@@ -499,6 +499,7 @@ it("keeps malformed requests and empty identities out of the passive inventory",
       url: `${browser.allowedOrigin}/valid`,
       method: "GET",
       status: null,
+      mime_type: null,
       encoded_data_length: null,
       initiator: expect.objectContaining({ type: "future-protocol-type" }),
     }),
@@ -809,8 +810,6 @@ const scopedRedirectEvents: NonNullable<FakeOptions["commandEvents"]> = (
     }),
     response("inside", finalUrl),
     request("outbound", `${origin}/leaving`, "POST", 10),
-    // The continuation alone must retire the prior row. A terminal
-    // response could independently discard it and hide that failure.
     request("outbound", "https://private.example.test/redirected", "GET", 11, {
       url: `${origin}/leaving`,
       status: 302,

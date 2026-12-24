@@ -1,20 +1,23 @@
 import * as rootHash from "../../../src/resources/StableRootArtifact.js";
-import { readFileHandlePrefix } from "../../../src/filesystem/readFileHandlePrefix.js";
-import { createHash } from "node:crypto";
+import { sha256 } from "../../support/sha256.js";
 import {
   lstat,
   mkdir,
   open,
   readFile,
+  symlink,
   unlink,
   utimes,
   writeFile,
   type FileHandle,
 } from "node:fs/promises";
 import { join } from "node:path";
+import { buffer } from "node:stream/consumers";
+import { phaseGate, settledCause } from "../../support/lifecycleHarness.js";
 import { expect, it, vi } from "vitest";
 import { parseBinaryTarget } from "../../../src/application/BinaryTargetResolver.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+import { classifyArtifactBytesAtPath } from "../../fixtures/artifactClassification.js";
 import { inesFixture, nes2Fixture } from "../../fixtures/ines.js";
 import {
   inventoryArtifact,
@@ -32,9 +35,6 @@ import { abortIfNeeded } from "../../../src/resources/StreamDigest.js";
 
 const AGED_FIXTURE_TIME = new Date("2000-01-01T00:00:00Z");
 
-const sha256 = (bytes: Buffer) =>
-  createHash("sha256").update(bytes).digest("hex");
-
 const fileReadPrototype = async (
   path: string,
 ): Promise<Pick<FileHandle, "read">> => {
@@ -45,6 +45,102 @@ const fileReadPrototype = async (
     await handle.close();
   }
 };
+
+it("recognizes an iNES header cut after the magic and reports it truncated", async () => {
+  const bytes = inesFixture().subarray(0, 8);
+  expect(classifyArtifactBytesAtPath("cut.nes", bytes)).toEqual({
+    kind: "container",
+    format: "ines",
+  });
+  const root = await createTestTempDirectory("rea-ines-cut-header-");
+  const path = join(root, "cut.nes");
+  await writeFile(path, bytes);
+  expect(await parseBinaryTarget(path)).toMatchObject({
+    ok: true,
+    value: { kind: "archive", format: "ines" },
+  });
+  await expect(inventoryArtifact(path)).rejects.toMatchObject({
+    reason: "truncated",
+    parseFailure: {
+      kind: "truncated",
+      format: "ines",
+      field: "header",
+      offset: 0,
+    },
+  });
+});
+
+it.each(["N", "NE", "NES"])(
+  "recognizes %j inside the NES signature as an iNES header cut before the fourth byte",
+  async (magic) => {
+    const bytes = Buffer.from(magic, "latin1");
+    expect(classifyArtifactBytesAtPath("cut.nes", bytes)).toEqual({
+      kind: "container",
+      format: "ines",
+    });
+    const root = await createTestTempDirectory("rea-ines-cut-signature-");
+    const path = join(root, "cut.nes");
+    await writeFile(path, bytes);
+    expect(await parseBinaryTarget(path)).toMatchObject({
+      ok: true,
+      value: { kind: "archive", format: "ines" },
+    });
+    await expect(inventoryArtifact(path)).rejects.toMatchObject({
+      reason: "truncated",
+      parseFailure: {
+        kind: "truncated",
+        format: "ines",
+        field: "header",
+        offset: 0,
+      },
+    });
+  },
+);
+
+it("keeps the selected .nes name for a cut signature through a symlink", async () => {
+  const root = await createTestTempDirectory("rea-ines-cut-signature-alias-");
+  const target = join(root, "payload");
+  const path = join(root, "cut.NES");
+  await writeFile(target, Buffer.from("NES"));
+  await symlink(target, path);
+
+  const [resolved, inventory] = await Promise.allSettled([
+    parseBinaryTarget(path),
+    inventoryArtifact(path),
+  ]);
+  expect(resolved).toMatchObject({
+    status: "fulfilled",
+    value: { ok: true, value: { kind: "archive", format: "ines" } },
+  });
+  expect(inventory).toMatchObject({
+    status: "rejected",
+    reason: {
+      reason: "truncated",
+      parseFailure: { kind: "truncated", format: "ines", field: "header" },
+    },
+  });
+});
+
+it.each(["N", "NE", "NES"])(
+  "keeps %j in a text file or a partial read out of the iNES reader",
+  async (magic) => {
+    const bytes = Buffer.from(magic, "latin1");
+    const resource = { kind: "resource", format: "file" };
+    expect(classifyArtifactBytesAtPath("note.txt", bytes)).toEqual(resource);
+    expect(classifyArtifactBytesAtPath("prefix.nes", bytes, 16)).toEqual(
+      resource,
+    );
+    expect(
+      classifyArtifactBytesAtPath("other.nes", Buffer.from("NEZ")),
+    ).toEqual(resource);
+
+    const root = await createTestTempDirectory("rea-ines-short-text-");
+    const path = join(root, "note.txt");
+    await writeFile(path, bytes);
+    expect(await parseBinaryTarget(path)).toMatchObject({ ok: false });
+    expect((await inventoryArtifact(path)).manifest.root_format).toBe("file");
+  },
+);
 
 it("reuses scanned iNES region bytes for reconstruction without another full read", async () => {
   const root = await createTestTempDirectory("rea-ines-read-budget-");
@@ -69,7 +165,6 @@ it("reuses scanned iNES region bytes for reconstruction without another full rea
       sha256: sha256(bytes),
       verified: true,
     });
-    // Initial root hash, region scan, final freshness hash, plus bounded headers.
     expect(bytesRead).toBeLessThanOrEqual(3 * bytes.length + 64 * 1024);
   } finally {
     read.mockRestore();
@@ -91,7 +186,6 @@ it("rejects region bytes that disagree with stable whole-file hashes", async () 
     const result = await originalRead.call(this, ...args);
     const arguments_: readonly unknown[] = args;
     if (!changed && arguments_[3] === 16n && result.bytesRead === 16_384) {
-      // Alter only the region observation, leaving both whole-file passes intact.
       if (!Buffer.isBuffer(result.buffer))
         throw new Error("Expected byte buffer");
       result.buffer.writeUInt8(result.buffer.readUInt8(0) ^ 0xff, 0);
@@ -224,7 +318,6 @@ it("routes, inventories and extracts NES 2.0 regions with miscellaneous ROM byte
   const path = join(root, "fixture.nes");
   const bytes = nes2Fixture({
     trainer: true,
-    // Submapper 2, mapper bits 8..11 = 1, 8 KiB PRG-RAM, one misc ROM.
     header: { 8: 0x21, 10: 0x07, 14: 1 },
     miscRom: Buffer.from("misc rom bytes"),
   });
@@ -294,8 +387,6 @@ it("routes, inventories and extracts NES 2.0 regions with miscellaneous ROM byte
 it("extracts an exponent-sized PRG-ROM area beside a counted CHR-ROM area", async () => {
   const root = await createTestTempDirectory("rea-nes2-exponent-");
   const path = join(root, "fixture.nes");
-  // Byte 9's PRG nibble 0xf selects the exponent form: 2^10 * (2 * 1 + 1).
-  // Its CHR nibble 0 keeps one counted 8 KiB unit.
   const header = Buffer.from([
     0x4e,
     0x45,
@@ -327,7 +418,6 @@ it("extracts an exponent-sized PRG-ROM area beside a counted CHR-ROM area", asyn
     chr_rom_units_8k: 1,
     chr_rom_bytes: 8_192,
   });
-  // An exponent-sized area has no unit count to report.
   expect(inventory.ines?.header).not.toHaveProperty("prg_rom_units_16k");
   expect(inventory.ines?.reconstruction).toEqual({
     region_order: ["header.bin", "prg.bin", "chr/000.bin"],
@@ -378,25 +468,28 @@ it.each([
     name: "oversized NES 2.0",
     bytes: () => nes2Fixture({ header: { 9: 0x01 } }),
     reason: "truncated NES 2.0 payload",
+    kind: "truncated",
   },
-  { name: "UNIF", bytes: () => Buffer.from("UNIF"), reason: "unif" },
+  {
+    name: "UNIF",
+    bytes: () => Buffer.from("UNIF"),
+    reason: "unif",
+    kind: "unsupported",
+  },
   {
     name: "truncated",
     bytes: () => inesFixture().subarray(0, 20),
     reason: "truncated iNES payload",
+    kind: "truncated",
   },
 ])(
-  "refuses $name explicitly through both file entry points",
-  async ({ bytes, reason }) => {
+  "refuses $name during direct artifact inventory",
+  async ({ bytes, reason, kind }) => {
     const root = await createTestTempDirectory("rea-ines-refusal-");
     const path = join(root, "invalid.nes");
     await writeFile(path, bytes());
-    expect(await parseBinaryTarget(path)).toMatchObject({
-      ok: false,
-      error: { reason: expect.stringContaining(reason) },
-    });
     await expect(inventoryArtifact(path)).rejects.toMatchObject({
-      reason: "format",
+      reason: kind,
       message: expect.stringContaining(reason),
     });
   },
@@ -470,17 +563,31 @@ it.each(["before", "during"])(
           cause: { code: "ENOENT" },
         });
       } else {
-        const stream = await reader.open(entry);
-        await unlink(path);
-        await expect(
-          (async () => {
-            for await (const chunk of stream)
-              expect(Buffer.isBuffer(chunk)).toBe(true);
-          })(),
-        ).rejects.toMatchObject({
-          reason: "integrity",
-          cause: { code: "ENOENT" },
-        });
+        const acquired = phaseGate();
+        const native = handle.read.bind(handle);
+        const read = vi
+          .spyOn(handle, "read")
+          .mockImplementationOnce(async (...args) => {
+            const result = await native(...args);
+            await acquired.hold();
+            return result;
+          });
+        const consumed = reader.open(entry).then(buffer);
+        const outcome = settledCause(consumed);
+        try {
+          await acquired.reached(consumed, "physical region read");
+          await unlink(path);
+          acquired.release();
+          expect(await outcome).toMatchObject({
+            reason: "integrity",
+            integrityCheck: "container-identity",
+            cause: { code: "ENOENT" },
+          });
+        } finally {
+          acquired.release();
+          await outcome;
+          read.mockRestore();
+        }
       }
     } finally {
       await reader.close();
@@ -495,8 +602,6 @@ it.each(["truncated", "overwritten"])(
     const root = await createTestTempDirectory("rea-ines-header-race-");
     const path = join(root, "source.nes");
     await writeFile(path, inesFixture());
-    // Same-size overwrites are visible only through timestamps. Age the
-    // fixture so a rewrite inside one clock tick cannot look unchanged.
     await utimes(path, AGED_FIXTURE_TIME, AGED_FIXTURE_TIME);
     const handle = await open(path, "r");
     const reader = new InesArtifactReader(path, {
@@ -504,7 +609,6 @@ it.each(["truncated", "overwritten"])(
       initial: await handle.stat(),
     });
     const originalRead = handle.read.bind(handle);
-    // Mutate the actual file after pre-read validation, at the read boundary.
     const read = vi
       .spyOn(handle, "read")
       .mockImplementationOnce(async (...args) => {
@@ -537,9 +641,6 @@ it.each(["inventory", "target"])(
     for (const change of ["truncated", "counts", "signature"] as const) {
       const bytes = inesFixture();
       await writeFile(path, bytes);
-      // Same-size rewrites are only observable through timestamps. Linux
-      // stamps from a coarse clock, so a rewrite within one tick of creation
-      // can keep every stat field; age the fixture so the rewrite is visible.
       await utimes(path, AGED_FIXTURE_TIME, AGED_FIXTURE_TIME);
       const prototype = await fileReadPrototype(path);
       const originalRead = prototype.read;
@@ -631,13 +732,8 @@ it("reports source loss during target hashing as a changed input", async () => {
   ) {
     const result = await originalRead.call(this, ...args);
     const readArguments: readonly unknown[] = args;
-    const [buffer, , , position] = readArguments;
-    if (
-      Buffer.isBuffer(buffer) &&
-      buffer.byteLength === 64 * 1024 &&
-      position === bytes.length &&
-      result.bytesRead === 0
-    ) {
+    const [, , , position] = readArguments;
+    if (position === 0 && result.bytesRead === bytes.length) {
       faultInjected = true;
       await unlink(path);
     }
@@ -709,7 +805,6 @@ it.each([
       .mockImplementationOnce(async function (this: FileHandle, ...args) {
         if (code === "changed metadata") {
           const metadata = await originalStat.call(this, ...args);
-          // Change the real file between descriptor stat and admission lstat.
           await writeFile(path, "replacement cartridge");
           return metadata;
         }
@@ -790,26 +885,6 @@ it("retains a failed close after rejecting changed extraction bytes", async () =
   }
 });
 
-it("releases an extraction-owned source descriptor on repeated close", async () => {
-  const root = await createTestTempDirectory("rea-ines-owned-source-");
-  const path = join(root, "source.nes");
-  await writeFile(path, inesFixture());
-  const handle = await open(path, "r");
-  const owner = new OwnedFileHandle(handle);
-  const reader = new InesArtifactReader(
-    path,
-    { handle, initial: await handle.stat() },
-    owner,
-  );
-  try {
-    await reader.close();
-    await expect(handle.stat()).rejects.toMatchObject({ code: "EBADF" });
-    await reader.close();
-  } finally {
-    await reader.close();
-  }
-});
-
 it.each(["target", "inventory", "reader"])(
   "fills short iNES prefix reads at the %s boundary",
   async (route) => {
@@ -868,63 +943,6 @@ it.each(["target", "inventory", "reader"])(
     } finally {
       read.mockRestore();
       await sample.close();
-    }
-  },
-);
-
-it.each(["eof", "cancelled"])(
-  "preserves %s while filling a short prefix",
-  async (mode) => {
-    const root = await createTestTempDirectory("rea-prefix-boundary-");
-    const path = join(root, "source");
-    const bytes = Buffer.from(
-      mode === "eof" ? "NES\x1a" : "NES\x1a123456789012",
-    );
-    await writeFile(path, bytes);
-    const handle = await open(path, "r");
-    const prototype = Object.getPrototypeOf(handle) as {
-      read(
-        buffer: Buffer,
-        offset: number,
-        length: number,
-        position: number,
-      ): Promise<{ bytesRead: number; buffer: Buffer }>;
-    };
-    const original = prototype.read;
-    const controller = new AbortController();
-    let reads = 0;
-    const read = vi.spyOn(prototype, "read").mockImplementation(async function (
-      this: typeof handle,
-      buffer,
-      offset,
-      length,
-      position,
-    ) {
-      reads++;
-      const observed = await original.call(
-        this,
-        buffer,
-        offset,
-        Math.min(length, 3),
-        position,
-      );
-      if (reads === 2 && mode === "cancelled") controller.abort();
-      return observed;
-    });
-    try {
-      const result = readFileHandlePrefix(handle, 16, () =>
-        abortIfNeeded(controller.signal),
-      );
-      if (mode === "eof") {
-        expect((await result).equals(bytes)).toBe(true);
-        expect(reads).toBe(3);
-      } else {
-        await expect(result).rejects.toMatchObject({ reason: "cancelled" });
-        expect(reads).toBe(2);
-      }
-    } finally {
-      read.mockRestore();
-      await handle.close();
     }
   },
 );

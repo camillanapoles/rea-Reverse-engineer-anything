@@ -1,7 +1,10 @@
 import { displayedEvidenceSubject } from "../../fixtures/evidenceSubject.js";
+import { createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+// distinct-adapter: CLI checks process working directory, positional inputs and pair flags. MCP checks import paths, server scope and retained sources.
 
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
@@ -37,7 +40,7 @@ cliTest(
       {
         operation: "observe",
         parameters: {},
-        result: { observed: true },
+        result: { observed: true, text: "測".repeat(8191) + "😀\ud800" },
         confidence: "observed",
         authority: "shipped-artifact",
       },
@@ -68,24 +71,24 @@ cliTest(
         },
       ),
     ]);
+    const leftBytes = serializeEvidenceBundle(left);
+    const displayBytes = serializeEvidenceBundle(displayOnly);
     await Promise.all([
-      writeFile(leftPath, serializeEvidenceBundle(left)),
-      writeFile(displayPath, serializeEvidenceBundle(displayOnly)),
+      writeFile(leftPath, leftBytes),
+      writeFile(displayPath, displayBytes),
       writeFile(changedPath, serializeEvidenceBundle(different)),
     ]);
     const compare = async (path: string) =>
       cli.run({ arguments: ["compare", leftPath, path, "--json"] });
-    const same = await compare(leftPath);
-    expect(same.exitCode).toBe(0);
-    expect(bundleComparisonResultSchema.parse(same.json)).toMatchObject({
-      status: "unchanged",
-      changes: [],
-    });
     const display = await compare(displayPath);
     expect(display.exitCode).toBe(0);
     const displayResult = bundleComparisonResultSchema.parse(display.json);
     expect(displayResult).toMatchObject({
       status: "unchanged",
+      left_bundle_sha256: createHash("sha256").update(leftBytes).digest("hex"),
+      right_bundle_sha256: createHash("sha256")
+        .update(displayBytes)
+        .digest("hex"),
       summary: { records_unchanged: 1, unresolved: 0 },
       changes: [],
     });
@@ -146,6 +149,58 @@ cliTest(
     });
     const call = await cli.sharedMcpCall?.();
     if (call === undefined) throw new Error("Expected shared MCP session");
+    const compact = await call("compare_bundles", {
+      left_bundle_path: leftPath,
+      right_bundle_path: changedPath,
+      detail: "summary",
+    });
+    expect(compact.isError, JSON.stringify(compact)).not.toBe(true);
+    const summary = parseEvidence(compact.structuredContent);
+    expect(summary.normalized_result).toMatchObject({
+      kind: "summary",
+      summary: {
+        status: "unknown",
+        counts: { unresolved: 2 },
+        retained_changes: 2,
+      },
+    });
+    const parentId = (
+      summary.normalized_result as { parent_evidence_id: string }
+    ).parent_evidence_id;
+    expect(summary.evidence_links).toContain(parentId);
+    const selected = await call("inspect_analysis_view", {
+      source: { kind: "retained-evidence", evidence_id: parentId },
+      view: { kind: "bundle-comparison", offset: 0, limit: 1 },
+    });
+    expect(selected.isError, JSON.stringify(selected)).not.toBe(true);
+    const comparison = bundleComparisonResultSchema.parse(differentResult.json);
+    expect(
+      parseEvidence(selected.structuredContent).normalized_result,
+    ).toMatchObject({
+      status: comparison.status,
+      parent_evidence_id: parentId,
+      items: comparison.changes.slice(0, 1),
+      coverage: { total: 2, examined: 1, next_offset: 1 },
+    });
+    const complete = await call("inspect_analysis_view", {
+      source: { kind: "retained-evidence", evidence_id: parentId },
+      view: { kind: "evidence-json", offset: 0, limit: 16384 },
+    });
+    expect(complete.isError, JSON.stringify(complete)).not.toBe(true);
+    const full = parseEvidence(complete.structuredContent)
+      .normalized_result as { text: string };
+    expect(parseEvidence(JSON.parse(full.text))).toMatchObject({
+      evidence_id: parentId,
+      normalized_result: comparison,
+    });
+    const mcpDisplay = await call("compare_bundles", {
+      left_bundle_path: leftPath,
+      right_bundle_path: displayPath,
+    });
+    expect(mcpDisplay.isError).not.toBe(true);
+    expect(
+      parseEvidence(mcpDisplay.structuredContent).normalized_result,
+    ).toEqual(displayResult);
     const mcp = await call("compare_bundles", {
       left_bundle_path: leftPath,
       right_bundle_path: changedPath,
@@ -273,7 +328,7 @@ cliTest(
 );
 
 cliTest(
-  "rejects relative bundle paths over stdio MCP while CLI resolves them from its cwd",
+  "enforces comparison input before file lookup across stdio MCP and CLI",
   async ({ cli }) => {
     const root = await createTestTempDirectory("rea-bundle-path-boundary-");
     const leftPath = join(root, "left.json");
@@ -284,12 +339,13 @@ cliTest(
       writeFile(rightPath, encoded),
     ]);
 
+    const schemas = createMcpSchemaValidation();
     const client = new Client(
       {
         name: "bundle-path-contract-test",
         version: "1",
       },
-      { jsonSchemaValidator: createMcpSchemaValidation() },
+      { jsonSchemaValidator: schemas },
     );
     const transport = new StdioClientTransport({
       command: process.execPath,
@@ -340,6 +396,61 @@ cliTest(
       });
     }
 
+    const missing = join(root, "missing.json");
+    const pair = {
+      left_evidence_id: `ev_${"a".repeat(64)}`,
+      right_evidence_id: `ev_${"b".repeat(64)}`,
+    };
+    const inputs = { left_bundle_path: missing, right_bundle_path: rightPath };
+    const recordPairs = [{ ...pair, unexpected_pair_field: true }];
+    const malformed = { ...inputs, record_pairs: recordPairs };
+    const rejected = await cli.run({
+      arguments: [
+        "compare",
+        missing,
+        rightPath,
+        "--record_pairs",
+        JSON.stringify(recordPairs),
+        "--json",
+      ],
+    });
+    const rejectedMcp = await client.callTool({
+      name: "compare_bundles",
+      arguments: malformed,
+    });
+    const error = {
+      code: "invalid_request",
+      details: {
+        issues: [
+          {
+            path: ["record_pairs", 0, "unexpected_pair_field"],
+            reason: "unknown_argument",
+          },
+        ],
+      },
+    };
+    expect(rejected.exitCode).toBe(1);
+    expect({
+      cli: rejected.json,
+      mcp: parseMcpToolError(rejectedMcp).error,
+    }).toMatchObject({ cli: error, mcp: error });
+    const { tools } = await client.listTools();
+    const advertised = tools.find(({ name }) => name === "compare_bundles");
+    if (advertised === undefined)
+      throw new Error("Missing compare_bundles schema");
+    expect(schemas.assertions.validateSchema(advertised.inputSchema)).toBe(
+      true,
+    );
+    expect(
+      schemas.assertions.validate(advertised.inputSchema, {
+        ...inputs,
+        record_pairs: [pair],
+      }),
+    ).toBe(true);
+    expect(schemas.assertions.validate(advertised.inputSchema, malformed)).toBe(
+      false,
+    );
+
     const absolute = await client.callTool({
       name: "compare_bundles",
       arguments: {
@@ -358,9 +469,13 @@ cliTest(
       environment: { HOME: root, REA_LOG_LEVEL: "silent" },
     });
     expect(relativeCli.exitCode).toBe(0);
-    expect(bundleComparisonResultSchema.parse(relativeCli.json)).toMatchObject({
+    const compared = bundleComparisonResultSchema.parse(relativeCli.json);
+    expect(compared).toMatchObject({
       status: "unchanged",
       changes: [],
     });
+    expect(parseEvidence(absolute.structuredContent).normalized_result).toEqual(
+      compared,
+    );
   },
 );

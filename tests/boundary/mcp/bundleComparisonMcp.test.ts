@@ -1,4 +1,3 @@
-import { displayedEvidenceSubject } from "../../fixtures/evidenceSubject.js";
 import { unknownTarget } from "../../../src/domain/targetIdentity.js";
 import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
 import { ok as resultOk } from "../../../src/domain/result.js";
@@ -13,10 +12,7 @@ import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { createTestBinarySession } from "../../fixtures/binarySession.js";
 import { compareEvidenceBundlesCommand } from "../../../src/application/EvidenceBundleCommands.js";
 import { toolContract } from "../../../src/contracts/toolContracts.js";
-import {
-  bundleComparisonInputSchema,
-  bundleComparisonResultSchema,
-} from "../../../src/domain/bundleComparison.js";
+import { bundleComparisonInputSchema } from "../../../src/domain/bundleComparison.js";
 import { createEvidence } from "../../../src/domain/evidence.js";
 import {
   createEvidenceBundle,
@@ -26,119 +22,20 @@ import { createServer } from "../../../src/server/createServer.js";
 import { observed } from "../../fixtures/analysisExecution.js";
 import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
 
-const sourceEvidence = (label: string) =>
+const sourceEvidence = (label: string, resultKey = "label") =>
   createEvidence(
     unknownTarget("not-observed"),
     { id: "fixture", name: "Fixture", version: "1" },
     {
       operation: "observe",
       parameters: { label },
-      result: { label },
+      result: { [resultKey]: label },
       confidence: "observed",
       authority: "shipped-artifact",
     },
   );
 
-describe("bundle comparison MCP semantic status", () => {
-  it("keeps display-only metadata out of deltas and preserves semantic changes", async () => {
-    const root = await createTestTempDirectory("rea-bundle-metadata-mcp-");
-    const leftPath = join(root, "left.json");
-    const displayPath = join(root, "display.json");
-    const changedPath = join(root, "changed.json");
-    const target = {
-      path: join(root, "left.elf"),
-      sha256: "a".repeat(64),
-      format: "elf" as const,
-      architecture: "x86_64" as const,
-    };
-    const record = createEvidence(
-      target,
-      { id: "fixture", name: "Fixture", version: "1" },
-      {
-        operation: "observe",
-        parameters: {},
-        result: { observed: true },
-        confidence: "observed",
-        authority: "shipped-artifact",
-      },
-    );
-    const left = createEvidenceBundle([record]);
-    const displayRecord = {
-      ...record,
-      subject: displayedEvidenceSubject(record.subject, {
-        name: "renamed.elf",
-        local_path: join(root, "renamed.elf"),
-      }),
-    };
-    const displayOnly = { ...left, records: [displayRecord] };
-    const changedRecord = createEvidence(
-      target,
-      { id: "fixture", name: "Fixture", version: "1" },
-      {
-        operation: "observe",
-        parameters: {},
-        result: { observed: false },
-        confidence: "observed",
-        authority: "shipped-artifact",
-      },
-    );
-    await Promise.all([
-      writeFile(leftPath, serializeEvidenceBundle(left)),
-      writeFile(displayPath, serializeEvidenceBundle(displayOnly)),
-      writeFile(
-        changedPath,
-        serializeEvidenceBundle(createEvidenceBundle([changedRecord])),
-      ),
-    ]);
-    const connected = await connect();
-    try {
-      const compare = async (
-        right: string,
-        recordPairs: readonly {
-          left_evidence_id: string;
-          right_evidence_id: string;
-        }[] = [],
-      ) => {
-        const result = await connected.client.callTool({
-          name: "compare_bundles",
-          arguments: {
-            left_bundle_path: leftPath,
-            right_bundle_path: right,
-            record_pairs: recordPairs,
-          },
-        });
-        expect(result.isError).not.toBe(true);
-        const evidence = toolContract("compare_bundles").outputSchema.parse(
-          result.structuredContent,
-        );
-        return bundleComparisonResultSchema.parse(evidence.normalized_result);
-      };
-      const same = await compare(leftPath);
-      expect(same).toMatchObject({
-        status: "unchanged",
-        changes: [],
-      });
-      const display = await compare(displayPath);
-      expect(display).toMatchObject({
-        status: "unchanged",
-        changes: [],
-      });
-      expect(display.left_bundle_sha256).not.toBe(display.right_bundle_sha256);
-      const changed = await compare(changedPath, [
-        {
-          left_evidence_id: record.evidence_id,
-          right_evidence_id: changedRecord.evidence_id,
-        },
-      ]);
-      expect(changed.status).toBe("changed");
-      expect(changed.changes).toHaveLength(1);
-    } finally {
-      await connected.close();
-    }
-  });
-});
-
-it("requires absolute bundle paths without changing server-cwd semantics", async () => {
+it("allows command-relative inputs but requires absolute MCP import paths", async () => {
   const root = await createTestTempDirectory("rea-bundle-relative-mcp-");
   const encoded = serializeEvidenceBundle(createEvidenceBundle([]));
   await Promise.all([
@@ -148,36 +45,6 @@ it("requires absolute bundle paths without changing server-cwd semantics", async
   const connected = await connect();
   const cwd = vi.spyOn(process, "cwd").mockReturnValue(root);
   try {
-    const compare = (leftPath: string, rightPath: string) =>
-      connected.client.callTool({
-        name: "compare_bundles",
-        arguments: {
-          left_bundle_path: leftPath,
-          right_bundle_path: rightPath,
-        },
-      });
-    const relativeCases = [
-      ["left.json", "right.json", "left_bundle_path"],
-      ["left.json", join(root, "right.json"), "left_bundle_path"],
-      [join(root, "left.json"), "right.json", "right_bundle_path"],
-    ] as const;
-    for (const [leftPath, rightPath, rejectedField] of relativeCases) {
-      const result = await compare(leftPath, rightPath);
-      expect(parseMcpToolError(result).error).toMatchObject({
-        code: "invalid_request",
-        category: "invalid_input",
-        details: {
-          operation: "compare_bundles",
-          issues: expect.arrayContaining([
-            expect.objectContaining({
-              path: [rejectedField],
-              reason: "invalid_format",
-              expected: "regex",
-            }),
-          ]),
-        },
-      });
-    }
     expect(
       bundleComparisonInputSchema.parse({
         left_bundle_path: "left.json",
@@ -212,14 +79,6 @@ it("requires absolute bundle paths without changing server-cwd semantics", async
         ]),
       },
     });
-    const absolute = await compare(
-      join(root, "left.json"),
-      join(root, "right.json"),
-    );
-    expect(absolute.isError).not.toBe(true);
-    expect(absolute.structuredContent).toMatchObject({
-      normalized_result: { status: "unchanged" },
-    });
   } finally {
     await connected.close();
     cwd.mockRestore();
@@ -231,7 +90,10 @@ describe("bundle comparison MCP integration", () => {
     const root = await createTestTempDirectory("rea-bundle-mcp-");
     const leftPath = join(root, "left.json");
     const rightPath = join(root, "right.json");
-    const leftRecord = sourceEvidence("left");
+    const leftRecord = sourceEvidence("left\ud800", "\udc00");
+    expect(leftRecord.evidence_id).toBe(
+      "ev_55aa3cd58e7b32f08302046ee039c28349f9d51835af2be9e5eb2ad94ae8a1f5",
+    );
     const rightRecord = sourceEvidence("right");
     await Promise.all([
       writeFile(

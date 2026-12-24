@@ -14,6 +14,7 @@ import {
   writeCaptureFolder,
 } from "../../../src/application/desktop/desktopCapture.fixture.js";
 import { parseEvidence } from "../../../src/domain/evidence.js";
+import { hasReadableProcDescriptor } from "../../fixtures/desktopDconfHost.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { cliTest } from "../../support/cli/cliFixture.js";
 import { serveCli as serve } from "./cliServeHarness.js";
@@ -75,7 +76,6 @@ cliTest.skipIf(process.platform !== "linux")(
       join(bundle, "envs/notes/notes_app.py"),
       "utf8",
     );
-    // Read the emitted Launch literal without importing agentenv or executing app hooks.
     const raw: unknown = JSON.parse(
       execFileSync(
         "python3",
@@ -141,11 +141,12 @@ it("exports and drafts between the checkpoints the command names", async () => {
   expect(
     parseEvidence(JSON.parse(drafted.stdout)).normalized_result,
   ).toMatchObject({ checkpoints: { baseline: "seed", final: "end" } });
+  expect(refused.exitCode).toBe(1);
   expect(JSON.parse(refused.stdout)).toMatchObject({
     code: "invalid_request",
     details: {
       operation: "describe_desktop_application_task",
-      issues: [{ path: ["end_checkpoint"] }],
+      issues: [{ path: ["end_checkpoint"], reason: "invalid_value" }],
     },
   });
 });
@@ -192,7 +193,6 @@ it("installs the packages each --extra-package names beside the app, and refuses
 });
 
 it("names a dconf database that changed by the seed but could not be read, so the seed holds none of its settings", async () => {
-  // As GnuCash's "Show tips at startup", unticked before seed in a computer without dconf-cli.
   const database = `${HOME}/.config/dconf/user`;
   const tips = "GVariant show-tips=false";
   const recorded = seedEndCapture();
@@ -241,11 +241,21 @@ it("names a dconf database that changed by the seed but could not be read, so th
     ).limitations.filter((line) => line.includes("~/.config/dconf/user"));
 
   const unread = await exportAt("bundle", "seed");
-  // At baseline the database did not exist yet, so nothing was lost.
   const before = await exportAt("baseline", "baseline");
 
-  expect(unread).toHaveLength(1);
-  expect(unread[0]).toContain("dconf is not installed (dconf-cli)");
+  expect(unread).toEqual([
+    expect.stringContaining(
+      "changed by the seed checkpoint but could not be read",
+    ),
+  ]);
+  if (await hasReadableProcDescriptor())
+    expect(unread[0]).toContain("dconf is not installed (dconf-cli)");
+  else {
+    expect(unread[0]).toContain(
+      "Export on Linux with readable /proc file descriptors",
+    );
+    expect(unread[0]).not.toContain("where dconf-cli is installed");
+  }
   expect(
     await readFile(join(root, "bundle/envs/notes/notes_app.py"), "utf8"),
   ).toContain('DCONF = ""');
